@@ -1,0 +1,11 @@
+@'
+# Level 3 Engineering Answers
+
+1. **Hybrid Architecture & Sampling Rate**: Slow plain-English grounding (`VisionGrounder` in `candidate/vision/grounder.py`) runs asynchronously on a daemon background thread triggered on startup, periodic keyframes (every 30 frames), or `LOST`/`REACQUIRING` states, while the main loop polls non-blockingly and runs a fast HSV color-histogram backprojection + ROI segmentation tracker (`FastMaskTracker`) every frame. On a CPU-only laptop at 640x480, `verify_and_benchmark.py` measured **140.9–153.1 FPS** sustained (`avg = 6.53–7.10 ms`, `p95 = 7.92–8.55 ms`).
+
+2. **Mask Image Processing**: Every frame's raw binary mask is denoised with morphological open (`5x5` ellipse) and close (`7x7` ellipse) operations, followed by connected-component selection scored by area and proximity to the previous centroid. Centroid (`centroid_px`, `centroid_norm`), area (`area_px`, `area_pct`), tight bounding box, oriented bounding box (`cv2.minAreaRect`), and principal-axis angle theta (`0.5 * atan2(2*mu11, mu20 - mu02)`) are computed directly from the binary mask via `cv2.moments`. Verified on a synthetic rotated rectangle (`32.0 deg`), achieving `(0.03, 0.02) px` centroid error, `2.26%` area error, and `31.77 deg` measured angle.
+
+3. **Failure & Re-Acquisition Handling**: The tracker rejects impossible frame-to-frame teleports exceeding 25% of the frame diagonal and filters components below `min_area_px = 120`. When no valid mask is found, it increments a miss counter, transitions `REACQUIRING -> LOST` after 4 consecutive misses with `area_px = 0` (no hallucinated mask), expands search to the full frame, and triggers async re-grounding until the target re-enters and locks back into `TRACKING`.
+
+4. **Live API Readiness**: Set `VISION_API_URL`, `VISION_API_KEY`, and `VISION_MODEL` in the environment (or `candidate/vision/.env` per `.env.example`) and run `python candidate/vision/runner.py --prompt "<description>" --video <file>` or `--live <camera|dir|stream>` with zero code edits (supports both OpenAI-compatible and Gemini REST endpoints). An edge case that could still challenge the fast local tracker is a monochrome/low-saturation object moving across a background of nearly identical color and texture between VLM keyframe syncs.
+'@ | Set-Content -Path candidate/notes/level-03-answers.md -Encoding utf8
