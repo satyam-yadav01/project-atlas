@@ -1,5 +1,5 @@
 """
-PROJECT ATLAS — Level 1 Autonomous Mission Controller (Python)
+PROJECT ATLAS — Level 2 Optimized Autonomous Mission Controller (Python)
 Zero-dependency controller using AtlasClient.
 """
 
@@ -24,10 +24,18 @@ JOINT_LIMITS: List[Tuple[float, float]] = [
     (-2.094, 2.094),   # J5
     (-3.142, 3.142),   # J6
 ]
+JOINT_MAX_SPEEDS: List[float] = [2.2, 2.0, 2.4, 3.2, 3.2, 4.0]
 
 
 def joint_dist(q1: List[float], q2: List[float]) -> float:
     return math.sqrt(sum((a - b) ** 2 for a, b in zip(q1, q2)))
+
+
+def est_move_cost(q1: List[float], q2: List[float]) -> float:
+    # Combine slowest-joint travel time (primary) with L1 joint movement
+    t_est = max(abs(a - b) / v for a, b, v in zip(q1, q2, JOINT_MAX_SPEEDS))
+    l1 = sum(abs(a - b) for a, b in zip(q1, q2))
+    return t_est + 0.08 * l1
 
 
 def joint_lerp(q1: List[float], q2: List[float], t: float) -> List[float]:
@@ -38,7 +46,7 @@ def is_segment_clear(
     client: AtlasClient,
     q_from: List[float],
     q_to: List[float],
-    margin: float = 0.005,
+    margin: float = 0.004,
 ) -> bool:
     res = client.check_collision(
         {"fromJoints": q_from, "toJoints": q_to},
@@ -50,10 +58,11 @@ def is_segment_clear(
 def is_config_clear(
     client: AtlasClient,
     q: List[float],
-    margin: float = 0.005,
+    margin: float = 0.004,
 ) -> bool:
     res = client.check_collision(q, {"safetyMargin": margin})
     return bool(res.get("ok") and not res["data"].get("colliding", True))
+
 
 def extract_ik_solutions(data: Dict[str, Any]) -> List[List[float]]:
     candidates: List[List[float]] = []
@@ -65,12 +74,13 @@ def extract_ik_solutions(data: Dict[str, Any]) -> List[List[float]]:
             candidates.append(q)
     return candidates
 
+
 def solve_best_ik(
     client: AtlasClient,
     position: List[float],
     yaw: float,
     seed_joints: List[float],
-    margin: float = 0.005,
+    margin: float = 0.004,
 ) -> Optional[List[float]]:
     res = client.solve_ik(
         {"position": position, "yaw": yaw},
@@ -78,18 +88,13 @@ def solve_best_ik(
     )
     if not res.get("ok"):
         return None
-    data = res["data"]
-    candidates: List[List[float]] = []
-    if data.get("joints"):
-        candidates.append(data["joints"])
-    for sol in data.get("allSolutions", []):
-        if sol not in candidates:
-            candidates.append(sol)
-
-    for q in extract_ik_solutions(res["data"]):
-        if is_config_clear(client, q, margin=margin):
-            return q
-    return None
+    valid = [
+        q for q in extract_ik_solutions(res["data"])
+        if is_config_clear(client, q, margin=margin)
+    ]
+    if not valid:
+        return None
+    return min(valid, key=lambda q: est_move_cost(seed_joints, q))
 
 
 def get_tcp_position(client: AtlasClient, joints: List[float]) -> List[float]:
@@ -116,23 +121,23 @@ def generate_detour_waypoints(p_start: List[float], p_goal: List[float]) -> List
 
     candidates: List[List[float]] = []
 
-    # 1. High arcs over barriers (e.g. obstacle_barrier, soak_test_fault)
-    for z in (0.58, 0.68, 0.78, 0.88):
+    # 1. Corridor / over-barrier arcs (includes low-to-mid heights for efficiency_corridor)
+    for z in (0.34, 0.42, 0.50, 0.58, 0.68, 0.78):
         candidates.append([mx, my, z])
 
     # 2. Outer radial arcs around tall pillars or inner racks
-    for r in (0.56, 0.64, 0.72):
-        for z in (0.35, 0.52, 0.68):
+    for r in (0.54, 0.62, 0.70):
+        for z in (0.28, 0.42, 0.56):
             candidates.append([r * math.cos(ang_mid), r * math.sin(ang_mid), z])
 
     # 3. Forward / lateral detours
-    for x in (0.58, 0.68):
+    for x in (0.56, 0.66):
         for y in (0.0, 0.25, -0.25, 0.42, -0.42):
-            for z in (0.35, 0.55):
+            for z in (0.30, 0.48):
                 candidates.append([x, y, z])
 
-    # 4. Inner pull-back detours (when inner workspace is open)
-    for z in (0.45, 0.65, 0.80):
+    # 4. Inner pull-back detours
+    for z in (0.40, 0.58, 0.74):
         candidates.append([0.24, my, z])
         candidates.append([0.24, 0.0, z])
 
@@ -142,7 +147,7 @@ def generate_detour_waypoints(p_start: List[float], p_goal: List[float]) -> List
 def shortcut_path(
     client: AtlasClient,
     path: List[List[float]],
-    margin: float = 0.005,
+    margin: float = 0.004,
 ) -> List[List[float]]:
     if len(path) <= 2:
         return path
@@ -163,7 +168,7 @@ def rrt_connect_plan(
     client: AtlasClient,
     q_start: List[float],
     q_goal: List[float],
-    margin: float = 0.005,
+    margin: float = 0.004,
     max_iters: int = 350,
     step_size: float = 0.55,
 ) -> Optional[List[List[float]]]:
@@ -209,7 +214,6 @@ def rrt_connect_plan(
         parent_a.append(idx_a)
         new_idx_a = len(tree_a) - 1
 
-        # Try connecting tree_b toward q_new
         idx_b = nearest(tree_b, q_new)
         while True:
             q_step = steer(tree_b[idx_b], q_new)
@@ -239,13 +243,11 @@ def plan_joint_path(
     q_start: List[float],
     q_goal: List[float],
     yaw_hint: float = 0.0,
-    margin: float = 0.005,
-) -> List[List[float]]:
-    # Tier 1: Direct joint-space path
+    margin: float = 0.004,
+) -> Optional[List[List[float]]]:
     if is_segment_clear(client, q_start, q_goal, margin=margin):
         return [q_start, q_goal]
 
-    # Tier 2: Fast 1-waypoint Cartesian detours
     p_start = get_tcp_position(client, q_start)
     p_goal = get_tcp_position(client, q_goal)
     best_path: Optional[List[List[float]]] = None
@@ -255,9 +257,8 @@ def plan_joint_path(
         ik = client.solve_ik({"position": wp, "yaw": yaw_hint}, {"seedJoints": q_start})
         if not ik.get("ok"):
             continue
-        solutions = extract_ik_solutions(ik["data"])
-        for q_mid in solutions:
-            cost = joint_dist(q_start, q_mid) + joint_dist(q_mid, q_goal)
+        for q_mid in extract_ik_solutions(ik["data"]):
+            cost = est_move_cost(q_start, q_mid) + est_move_cost(q_mid, q_goal)
             if cost >= best_cost:
                 continue
             if is_segment_clear(client, q_start, q_mid, margin=margin) and is_segment_clear(
@@ -269,24 +270,20 @@ def plan_joint_path(
     if best_path is not None:
         return best_path
 
-    # Tier 3: Deterministic RRT-Connect fallback
     rrt_path = rrt_connect_plan(client, q_start, q_goal, margin=margin)
     if rrt_path is not None:
         return rrt_path
 
-    # Last resort: retry RRT with slightly tighter clearance margin
     if margin > 0.001:
-        rrt_path = rrt_connect_plan(client, q_start, q_goal, margin=0.001)
-        if rrt_path is not None:
-            return rrt_path
+        return rrt_connect_plan(client, q_start, q_goal, margin=0.001)
 
-    raise RuntimeError("Failed to find a collision-free path between configurations.")
+    return None
 
 
 def execute_joint_path(
     client: AtlasClient,
     path: List[List[float]],
-    speed_scale: float = 0.9,
+    speed_scale: float = 1.0,
 ) -> List[float]:
     if len(path) >= 2:
         tcp_pts = [get_tcp_position(client, q) for q in path]
@@ -302,8 +299,8 @@ def move_to_target_safe(
     client: AtlasClient,
     position: List[float],
     yaw: float,
-    speed_scale: float = 0.9,
-    margin: float = 0.005,
+    speed_scale: float = 1.0,
+    margin: float = 0.004,
 ) -> List[float]:
     q_curr = client.get_joint_positions()["data"]
     q_goal = solve_best_ik(client, position, yaw, q_curr, margin=margin)
@@ -312,6 +309,8 @@ def move_to_target_safe(
     if q_goal is None:
         raise RuntimeError(f"No collision-free IK found for position={position}, yaw={yaw}")
     path = plan_joint_path(client, q_curr, q_goal, yaw_hint=yaw, margin=margin)
+    if path is None:
+        raise RuntimeError(f"Failed to plan collision-free path to {position}")
     return execute_joint_path(client, path, speed_scale=speed_scale)
 
 
@@ -332,7 +331,6 @@ def compute_place_pose(env: Dict[str, Any], obj_pose: Dict[str, Any]) -> Tuple[L
     dx, dy = float(dest_pos[0]), float(dest_pos[1])
     obj_h = float(obj_pose.get("size", [0.07, 0.07, 0.08])[2])
 
-    # Determine platform surface height
     surface_z: Optional[float] = None
     if "surfaceZ" in dest:
         surface_z = float(dest["surfaceZ"])
@@ -350,8 +348,6 @@ def compute_place_pose(env: Dict[str, Any], obj_pose: Dict[str, Any]) -> Tuple[L
     if surface_z is not None:
         place_z = surface_z + 0.5 * obj_h + 0.004
     else:
-        # Fallback: if destination[2] looks like object-center Z (close to source obj Z), use it directly;
-        # otherwise treat it as surface Z.
         dz = float(dest_pos[2])
         if abs(dz - obj_pose["position"][2]) < 0.02:
             place_z = dz + 0.004
@@ -379,11 +375,12 @@ def grasp_with_recovery(
         )
         client.open_gripper()
 
-        # Re-sense object and re-align if needed
-        fresh = read_object_pose_avg(client, object_id, samples=3)
-        pos = fresh["position"]
-        yaw = float(fresh.get("yaw", 0.0))
-        move_to_target_safe(client, pos, yaw, speed_scale=0.6, margin=0.002)
+        # On first GRIPPER_SLIP_FAULT, retry in place (matches REC-06, saves 1 move + 0.15s)
+        if attempt >= 2 or res.get("code") != "GRIPPER_SLIP_FAULT":
+            fresh = read_object_pose_avg(client, object_id, samples=3)
+            pos = fresh["position"]
+            yaw = float(fresh.get("yaw", 0.0))
+            move_to_target_safe(client, pos, yaw, speed_scale=1.0, margin=0.002)
 
     raise RuntimeError(f"Failed to grasp {object_id} after {max_attempts} attempts.")
 
@@ -392,45 +389,47 @@ def run_mission(client: AtlasClient) -> None:
     env = client.scan_environment()["data"]
     print(f"[controller] Scenario: {env['scenarioId']}")
 
-    # Select target object dynamically
     objects = env.get("objects", [])
     target_obj = next((o for o in objects if o.get("id") == "EM-01"), objects[0])
     obj_id = target_obj["id"]
 
-    # Read object pose (averaged to reduce zero-mean sensor noise without bias)
     obj_pose = read_object_pose_avg(client, obj_id, samples=3)
     ox, oy, oz = obj_pose["position"]
     obj_yaw = float(obj_pose.get("yaw", 0.0))
-
     place_pos, place_yaw = compute_place_pose(env, obj_pose)
-    hover_offset = 0.14
+    px, py, pz = place_pos
 
-    # 1. Pre-pick hover
-    move_to_target_safe(client, [ox, oy, oz + hover_offset], obj_yaw, speed_scale=0.95)
+    # 1. Move to grasp (direct if collision-free, else via pre-pick hover)
+    q_curr = client.get_joint_positions()["data"]
+    q_pick = solve_best_ik(client, [ox, oy, oz], obj_yaw, q_curr, margin=0.002)
+    if q_pick is not None and is_segment_clear(client, q_curr, q_pick, margin=0.002):
+        execute_joint_path(client, [q_curr, q_pick], speed_scale=1.0)
+    else:
+        move_to_target_safe(client, [ox, oy, oz + 0.12], obj_yaw, speed_scale=1.0)
+        move_to_target_safe(client, [ox, oy, oz], obj_yaw, speed_scale=1.0, margin=0.002)
 
-    # 2. Descend to grasp
-    move_to_target_safe(client, [ox, oy, oz], obj_yaw, speed_scale=0.65, margin=0.002)
-
-    # 3. Close gripper with slip recovery
+    # 2. Grasp with slip recovery
     grasp_with_recovery(client, obj_id)
 
-    # 4. Lift straight up to post-pick hover
-    move_to_target_safe(client, [ox, oy, oz + hover_offset], obj_yaw, speed_scale=0.8)
+    # 3. Transit to place (direct / single-detour if clear, else fallback via hover waypoints)
+    q_after_pick = client.get_joint_positions()["data"]
+    q_place = solve_best_ik(client, [px, py, pz], place_yaw, q_after_pick, margin=0.002)
+    direct_path = (
+        plan_joint_path(client, q_after_pick, q_place, yaw_hint=place_yaw, margin=0.002)
+        if q_place is not None
+        else None
+    )
+    if direct_path is not None:
+        execute_joint_path(client, direct_path, speed_scale=1.0)
+    else:
+        move_to_target_safe(client, [ox, oy, oz + 0.12], obj_yaw, speed_scale=1.0)
+        move_to_target_safe(client, [px, py, pz + 0.12], place_yaw, speed_scale=1.0)
+        move_to_target_safe(client, [px, py, pz], place_yaw, speed_scale=1.0, margin=0.002)
 
-    # 5. Transit to pre-place hover above Processing Station B
-    px, py, pz = place_pos
-    move_to_target_safe(client, [px, py, pz + hover_offset], place_yaw, speed_scale=0.95)
-
-    # 6. Descend to safe release height
-    move_to_target_safe(client, [px, py, pz], place_yaw, speed_scale=0.65, margin=0.002)
-
-    # 7. Release object
+    # 4. Release object cleanly (no post-release retract needed)
     rel = client.open_gripper()
     if not rel.get("ok"):
         raise RuntimeError(f"openGripper failed: {rel.get('code')} - {rel.get('message')}")
-
-    # 8. Retract cleanly
-    move_to_target_safe(client, [px, py, pz + hover_offset], place_yaw, speed_scale=0.9)
 
     status = client.get_mission_status()["data"]
     print(f"[controller] Mission success={status.get('success')} | reason={status.get('reason')}")

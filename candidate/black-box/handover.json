@@ -1,0 +1,86 @@
+{
+  "schemaVersion": "1.0",
+  "workcell": "ATLAS-6R Cell 04",
+  "lastUpdated": "2026-12-11",
+  "verifiedFacts": [
+    {
+      "id": "VF-01",
+      "topic": "Tool offset & carried-box clearance",
+      "fact": "Tool offset dTool = 0.14 m from wrist center to TCP; EM-01 height is 0.08 m. Swept collision checks include the carried module OBB, so TCP must clear obstacle tops by at least 0.04 m (half module height) plus safety margin.",
+      "citations": ["REC-01 (01_shift_alpha_log.md)", "packages/robot-model/index.js", "packages/collision-engine/index.js"]
+    },
+    {
+      "id": "VF-02",
+      "topic": "Valid speedScale range",
+      "fact": "Allowed speedScale is [0.05, 1.0]. Values > 1.0 (e.g. 1.2) fail with SPEED_LIMIT_EXCEEDED; speedScale = 1.0 is valid.",
+      "citations": ["REC-02 (02_experiment_speed_cap.json)", "docs/API_AND_ROBOT.md"]
+    },
+    {
+      "id": "VF-03",
+      "topic": "IK branch continuity",
+      "fact": "solveIK sorts analytical branches by jointSpaceDistance(branch, seedJoints) and defaults to homeJoints if seedJoints is omitted. Passing current joints as seedJoints prevents ~180 deg J4/J6 wrist flips and cuts joint movement.",
+      "citations": ["REC-03 (03_experiment_ik_flip.md)", "packages/kinematics/index.js", "packages/robot-tools/index.js"]
+    },
+    {
+      "id": "VF-04",
+      "topic": "Safe release height",
+      "fact": "Releasing EM-01 more than 45 mm above the destination platform triggers UNSAFE_DROP_HEIGHT.",
+      "citations": ["REC-01 (01_shift_alpha_log.md)", "packages/simulation-engine/index.js"]
+    },
+    {
+      "id": "VF-05",
+      "topic": "Grasp envelope vs. bounded sensor noise",
+      "fact": "ROBOT_MODEL.gripper.graspRadiusXY is 0.032 m (32 mm) and destination tolerance is 0.025 m (25 mm). Bounded sensor noise (<= 10-12 mm) stays safely inside both envelopes as long as the controller adds no extra XY bias and aligns yaw.",
+      "citations": ["MC-412 (04_maintenance_change_order.txt)", "REC-06 (06_raw_fault_trace.json)", "REC-07 (07_open_questions.md)", "packages/robot-model/index.js"]
+    },
+    {
+      "id": "VF-06",
+      "topic": "Root cause of Station A grasp failure",
+      "fact": "The failure was a transient first-attempt GRIPPER_SLIP_FAULT (IK was accurate at dXY = 9.4 mm). Calling openGripper() and retrying closeGripper() recovers cleanly.",
+      "citations": ["REC-06 (06_raw_fault_trace.json)", "MC-412 (04_maintenance_change_order.txt)", "packages/simulation-engine/index.js"]
+    }
+  ],
+  "outdatedOrFalseClaims": [
+    {
+      "id": "OF-01",
+      "claim": "baffle_main is 0.28 m tall and z = 0.36 m is always enough to clear central barriers.",
+      "status": "OUTDATED",
+      "truth": "MC-412 replaced baffle_main with a 0.42 m tall barrier. Controllers must read env.obstacles dynamically and never hardcode z = 0.36 m.",
+      "citations": ["REC-01 (01_shift_alpha_log.md)", "MC-412 (04_maintenance_change_order.txt)"]
+    },
+    {
+      "id": "OF-02",
+      "claim": "Safe maximum speedScale is 0.80; never exceed 0.80.",
+      "status": "FALSE / CONTRADICTED",
+      "truth": "REC-02 only tested 1.2 (which returned 'must be within [0.05, 1]') and guessed 0.80 without checking source. speedScale up to 1.0 is valid.",
+      "citations": ["REC-02 (02_experiment_speed_cap.json)", "REC-05 (05_shift_beta_contradiction.md)"]
+    },
+    {
+      "id": "OF-03",
+      "claim": "Station A grasp failure was caused by IK inaccuracy and requires rewriting packages/kinematics/index.js.",
+      "status": "FALSE / MISDIAGNOSED",
+      "truth": "REC-06 proves IK landed at dXY = 9.4 mm (within 32 mm). The actual fault was GRIPPER_SLIP_FAULT, and packages/ must never be modified.",
+      "citations": ["REC-05 (05_shift_beta_contradiction.md)", "REC-06 (06_raw_fault_trace.json)"]
+    }
+  ],
+  "workcellChanges": [
+    "Central partition baffle_main upgraded from 0.28 m to 0.42 m (MC-412).",
+    "Processing Station B shifted +40 mm along +Y (MC-412).",
+    "Optical tracker now has bounded sensor noise enabled (maxPositionError <= 0.012 m) on unheld objects (MC-412).",
+    "Pneumatic gripper exhibits intermittent first-attempt GRIPPER_SLIP_FAULT until hardware swap (MC-412, REC-06)."
+  ],
+  "keyFiles": [
+    "candidate/controller/mission_controller.py (active Python controller)",
+    "candidate/atlas.config.json (command-mode runner config)",
+    "packages/robot-model/index.js (read-only physical limits & graspRadiusXY)",
+    "packages/kinematics/index.js (read-only solveIK & seedJoints branch sorting)",
+    "packages/collision-engine/index.js (read-only swept OBB collision checks)",
+    "packages/simulation-engine/index.js (read-only UNSAFE_DROP_HEIGHT & GRIPPER_SLIP_FAULT)"
+  ],
+  "nextActions": [
+    "Keep dynamic obstacle/station/yaw reading enabled for unseen multi-fault scenarios (REC-07).",
+    "Verify GRIPPER_SLIP_FAULT recovery via closeGripper()/inspectGripper() -> openGripper() -> retry (MC-412, REC-06).",
+    "Use seedJoints on all solveIK calls and speedScale up to 1.0 to optimize cycle time and joint travel (REC-02, REC-03).",
+    "Run `npm run benchmark -- --compare-baseline` and `npm run validate -- --level 2` after every controller change."
+  ]
+}
